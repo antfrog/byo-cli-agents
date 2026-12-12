@@ -106,7 +106,7 @@ func (e *actorExecutor) prompt(ctx context.Context, request *a2asrv.ExecutorCont
 	var parts []string
 	for _, part := range request.Message.Parts {
 		if _, ok := part.Content.(a2a.Text); !ok {
-			return "", errors.New("Antigravity accepts text messages only")
+			return "", errors.New("Only text messages are supported")
 		}
 		parts = append(parts, part.Text())
 	}
@@ -125,7 +125,7 @@ func (e *actorExecutor) prompt(ctx context.Context, request *a2asrv.ExecutorCont
 	stateFile := filepath.Join(sessionsDir, contextKey)
 	previousBytes, err := os.ReadFile(stateFile)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", errors.New("Could not read the Antigravity session")
+		return "", errors.New("Could not read the agent session")
 	}
 	previous := strings.TrimSpace(string(previousBytes))
 	if previous == "" && e.instructions != "" {
@@ -141,51 +141,51 @@ func (e *actorExecutor) prompt(ctx context.Context, request *a2asrv.ExecutorCont
 	}
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(e.endpoint, "/")+"/v1/turn", bytes.NewReader(payload))
 	if err != nil {
-		return "", errors.New("Invalid Antigravity runner address")
+		return "", errors.New("Invalid runner address")
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
 	// The Substrate egress gateway replaces this placeholder with the scoped Secret.
 	httpRequest.Header.Set("Authorization", "Bearer placeholder")
 	resp, err := e.client.Do(httpRequest)
 	if err != nil {
-		return "", errors.New("Could not reach the Antigravity runner")
+		return "", errors.New("Could not reach the runner")
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusPreconditionRequired:
-		return "", errors.New("Antigravity Google login is required on the agy Pod")
+		return "", errors.New("OAuth login is required on the runner Pod")
 	case http.StatusTooManyRequests:
-		return "", errors.New("Antigravity is handling another request. Try again shortly")
+		return "", errors.New("Runner is handling another request. Try again shortly")
 	default:
-		return "", fmt.Errorf("Antigravity returned HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("Runner returned HTTP %d", resp.StatusCode)
 	}
 	var response answer
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 6*maxReplyBytes+2048)).Decode(&response); err != nil ||
 		response.SessionID == "" || len(response.SessionID) > 128 || len(response.Text) > maxReplyBytes {
-		return "", errors.New("Invalid Antigravity reply")
+		return "", errors.New("Invalid runner reply")
 	}
 	if response.SessionID != previous {
 		if err := os.MkdirAll(sessionsDir, 0700); err != nil {
-			return "", errors.New("Could not store the Antigravity session")
+			return "", errors.New("Could not store the agent session")
 		}
 		staged, err := os.CreateTemp(sessionsDir, filepath.Base(stateFile)+".tmp-*")
 		if err != nil {
-			return "", errors.New("Could not store the Antigravity session")
+			return "", errors.New("Could not store the agent session")
 		}
 		stagedPath := staged.Name()
 		if _, err := staged.WriteString(response.SessionID); err != nil {
 			_ = staged.Close()
 			_ = os.Remove(stagedPath)
-			return "", errors.New("Could not store the Antigravity session")
+			return "", errors.New("Could not store the agent session")
 		}
 		if err := staged.Close(); err != nil {
 			_ = os.Remove(stagedPath)
-			return "", errors.New("Could not store the Antigravity session")
+			return "", errors.New("Could not store the agent session")
 		}
 		if err := os.Rename(stagedPath, stateFile); err != nil {
 			_ = os.Remove(stagedPath)
-			return "", errors.New("Could not store the Antigravity session")
+			return "", errors.New("Could not store the agent session")
 		}
 	}
 	return response.Text, nil
@@ -194,13 +194,13 @@ func (e *actorExecutor) prompt(ctx context.Context, request *a2asrv.ExecutorCont
 func runnerEndpoint(raw string) (string, error) {
 	endpoint := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if endpoint == "" {
-		return "", errors.New("AGY_RUNNER_URL is required")
+		return "", errors.New("RUNNER_URL is required")
 	}
 	return endpoint, nil
 }
 
 func serveActor() error {
-	endpoint, err := runnerEndpoint(os.Getenv("AGY_RUNNER_URL"))
+	endpoint, err := runnerEndpoint(os.Getenv("RUNNER_URL"))
 	if err != nil {
 		return err
 	}
@@ -225,12 +225,13 @@ func serveActor() error {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
+	agentName := cmp.Or(runtime.Name, "byo-cli-agents")
 	application, err := app.New(app.AppConfig{
 		ControlPlaneURL:  runtime.ControlPlaneUrl,
 		MaxContentLength: runtime.MaxContentLength,
-		AgentCard:        a2a.AgentCard{Name: "agy", Version: "1", Capabilities: a2a.AgentCapabilities{Streaming: true}},
+		AgentCard:        a2a.AgentCard{Name: agentName, Version: "1", Capabilities: a2a.AgentCapabilities{Streaming: true}},
 		Port:             fmt.Sprint(cmp.Or(runtime.GetPort(), 80)),
-		AppName:          cmp.Or(runtime.Name, "agy"),
+		AppName:          agentName,
 		Logger:           logger,
 	}, executor)
 	if err != nil {

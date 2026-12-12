@@ -1,7 +1,6 @@
 #!/bin/sh
 set -eu
 
-MANIFEST_URL='https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64_musl.json'
 GCS_PREFIX='https://storage.googleapis.com/antigravity-public/antigravity-cli/'
 INSTALL_DIR="${AGY_INSTALL_DIR:-/opt/agy}"
 
@@ -9,6 +8,35 @@ fail() {
     printf 'install-agy: %s\n' "$1" >&2
     exit 1
 }
+
+detect_libc() {
+    if [ -n "${AGY_LIBC:-}" ]; then
+        printf '%s\n' "$AGY_LIBC"
+        return 0
+    fi
+    if [ -e /lib/ld-musl-x86_64.so.1 ]; then
+        printf 'musl\n'
+    elif command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+        printf 'musl\n'
+    else
+        printf 'glibc\n'
+    fi
+}
+
+LIBC=$(detect_libc)
+case "$LIBC" in
+    glibc)
+        MANIFEST_URL='https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json'
+        ARCHIVE_SUBPATH='linux-x64/cli_linux_x64.tar.gz'
+        ;;
+    musl)
+        MANIFEST_URL='https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64_musl.json'
+        ARCHIVE_SUBPATH='linux-x64-musl/cli_linux_x64_musl.tar.gz'
+        ;;
+    *)
+        fail "unsupported AGY_LIBC: $LIBC (expected glibc or musl)"
+        ;;
+esac
 
 curl_https() {
     curl --fail --silent --show-error --location \
@@ -122,7 +150,7 @@ else
     else
         case "$requested_version" in
             *-*)
-                download_url="${GCS_PREFIX}${requested_version}/linux-x64-musl/cli_linux_x64_musl.tar.gz"
+                download_url="${GCS_PREFIX}${requested_version}/${ARCHIVE_SUBPATH}"
                 if [ -n "$requested_sha512" ]; then
                     expected_sha512="$requested_sha512"
                 else
