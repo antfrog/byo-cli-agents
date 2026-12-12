@@ -595,9 +595,9 @@ func TestRunnerEndpointNormalization(t *testing.T) {
 }
 
 func TestServeActorRejectsSlashOnlyRunnerURL(t *testing.T) {
-	t.Setenv("AGY_RUNNER_URL", "///")
-	if err := serveActor(); err == nil || err.Error() != "AGY_RUNNER_URL is required" {
-		t.Fatalf("serveActor() error = %v, want AGY_RUNNER_URL is required", err)
+	t.Setenv("RUNNER_URL", "///")
+	if err := serveActor(); err == nil || err.Error() != "RUNNER_URL is required" {
+		t.Fatalf("serveActor() error = %v, want RUNNER_URL is required", err)
 	}
 }
 
@@ -719,13 +719,15 @@ func TestHelperACPProcess(t *testing.T) {
 }
 
 func TestRunCommandTurnStderrLogging(t *testing.T) {
-	helperSpec := func(t *testing.T, mode string, logs *[]string) acpCommandSpec {
+	helperService := func(t *testing.T, mode string, logs *[]string) *runnerService {
 		t.Helper()
-		return acpCommandSpec{
+		return &runnerService{
+			backend: &agyBackend{
+				bin:  os.Args[0],
+				args: []string{"-test.run=^TestHelperACPProcess$"},
+				env:  append(os.Environ(), "AGY_TEST_HELPER_MODE="+mode),
+			},
 			workspaceRoot: t.TempDir(),
-			bin:           os.Args[0],
-			args:          []string{"-test.run=^TestHelperACPProcess$"},
-			env:           append(os.Environ(), "AGY_TEST_HELPER_MODE="+mode),
 			logf: func(format string, args ...any) {
 				*logs = append(*logs, fmt.Sprintf(format, args...))
 			},
@@ -734,7 +736,7 @@ func TestRunCommandTurnStderrLogging(t *testing.T) {
 
 	t.Run("logs stderr on failure", func(t *testing.T) {
 		var logs []string
-		_, err := runCommandTurn(context.Background(), turn{ContextID: "ctx-1", Prompt: "hi"}, helperSpec(t, "crash", &logs))
+		_, err := helperService(t, "crash", &logs).runTurn(context.Background(), turn{ContextID: "ctx-1", Prompt: "hi"})
 		if err == nil {
 			t.Fatal("expected error from crashing helper")
 		}
@@ -748,7 +750,7 @@ func TestRunCommandTurnStderrLogging(t *testing.T) {
 
 	t.Run("truncates large stderr to tail", func(t *testing.T) {
 		var logs []string
-		_, err := runCommandTurn(context.Background(), turn{ContextID: "ctx-2", Prompt: "hi"}, helperSpec(t, "noisy-crash", &logs))
+		_, err := helperService(t, "noisy-crash", &logs).runTurn(context.Background(), turn{ContextID: "ctx-2", Prompt: "hi"})
 		if err == nil {
 			t.Fatal("expected error from noisy crashing helper")
 		}
@@ -768,9 +770,9 @@ func TestRunCommandTurnStderrLogging(t *testing.T) {
 
 	t.Run("does not log stderr on success", func(t *testing.T) {
 		var logs []string
-		got, err := runCommandTurn(context.Background(), turn{ContextID: "ctx-3", Prompt: "hi"}, helperSpec(t, "success-with-stderr", &logs))
+		got, err := helperService(t, "success-with-stderr", &logs).runTurn(context.Background(), turn{ContextID: "ctx-3", Prompt: "hi"})
 		if err != nil || got != (answer{SessionID: "s1", Text: "hello"}) {
-			t.Fatalf("runCommandTurn() = (%v, %v)", got, err)
+			t.Fatalf("runTurn() = (%v, %v)", got, err)
 		}
 		if len(logs) != 0 {
 			t.Fatalf("expected no logs on success, got %v", logs)
@@ -779,10 +781,8 @@ func TestRunCommandTurnStderrLogging(t *testing.T) {
 
 	t.Run("http response hides stderr while runner logs it", func(t *testing.T) {
 		var logs []string
-		spec := helperSpec(t, "crash", &logs)
-		handler := runnerHandler("secret-token", func(ctx context.Context, input turn) (answer, error) {
-			return runCommandTurn(ctx, input, spec)
-		})
+		svc := helperService(t, "crash", &logs)
+		handler := runnerHandler("secret-token", svc.runTurn)
 		req := httptest.NewRequest(http.MethodPost, "/v1/turn", strings.NewReader(`{"contextId":"ctx-4","prompt":"hi"}`))
 		req.Header.Set("Authorization", "Bearer secret-token")
 		recorder := httptest.NewRecorder()
@@ -796,6 +796,240 @@ func TestRunCommandTurnStderrLogging(t *testing.T) {
 		}
 		if len(logs) != 1 || !strings.Contains(logs[0], "fatal: credential store unavailable") {
 			t.Fatalf("expected stderr in runner logs, got %v", logs)
+		}
+	})
+}
+
+type stubBackend struct {
+	name string
+	run  func(ctx context.Context, request turn, runtime turnRuntime) (answer, error)
+}
+
+func (b stubBackend) Name() string { return b.name }
+
+func (b stubBackend) RunTurn(ctx context.Context, request turn, runtime turnRuntime) (answer, error) {
+	return b.run(ctx, request, runtime)
+}
+
+func TestLoadRunnerConfig(t *testing.T) {
+	validToken := strings.Repeat("a", 32)
+	mapEnv := func(values map[string]string) func(string) string {
+		return func(key string) string { return values[key] }
+	}
+
+	t.Run("requires 32-byte RUNNER_TOKEN", func(t *testing.T) {
+		for _, token := range []string{"", "short-token"} {
+			_, err := loadRunnerConfig(mapEnv(map[string]string{"RUNNER_TOKEN": token}))
+			if err == nil || !strings.Contains(err.Error(), "RUNNER_TOKEN") {
+				t.Fatalf("loadRunnerConfig(token=%q) err = %v", token, err)
+			}
+		}
+	})
+
+	t.Run("defaults to agy backend and paths", func(t *testing.T) {
+		cfg, err := loadRunnerConfig(mapEnv(map[string]string{"RUNNER_TOKEN": validToken}))
+		if err != nil {
+			t.Fatalf("loadRunnerConfig() error = %v", err)
+		}
+		if cfg.backendName != "agy" || cfg.backend.Name() != "agy" {
+			t.Fatalf("backend = (%q, %q), want agy", cfg.backendName, cfg.backend.Name())
+		}
+		if cfg.homeDir != "/home/agy" || cfg.workspaceDir != "/tmp/agy-workspaces" || cfg.cliBin != "/opt/agy/agy" {
+			t.Fatalf("unexpected default paths: %+v", cfg)
+		}
+	})
+
+	t.Run("normalizes backend name and applies path overrides", func(t *testing.T) {
+		cfg, err := loadRunnerConfig(mapEnv(map[string]string{
+			"RUNNER_TOKEN":         validToken,
+			"RUNNER_BACKEND":       "  AGY ",
+			"RUNNER_HOME":          "/var/lib/cli-home",
+			"RUNNER_WORKSPACE_DIR": "/var/tmp/workspaces",
+			"RUNNER_CLI_BIN":       "/opt/custom/bin/agy",
+		}))
+		if err != nil {
+			t.Fatalf("loadRunnerConfig() error = %v", err)
+		}
+		if cfg.backendName != "agy" || cfg.homeDir != "/var/lib/cli-home" ||
+			cfg.workspaceDir != "/var/tmp/workspaces" || cfg.cliBin != "/opt/custom/bin/agy" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+		agy, ok := cfg.backend.(*agyBackend)
+		if !ok {
+			t.Fatalf("expected *agyBackend, got %T", cfg.backend)
+		}
+		if agy.bin != "/opt/custom/bin/agy" {
+			t.Fatalf("agy.bin = %q, want /opt/custom/bin/agy", agy.bin)
+		}
+		envMap := make(map[string]string, len(agy.env))
+		for _, kv := range agy.env {
+			k, v, _ := strings.Cut(kv, "=")
+			envMap[k] = v
+		}
+		if envMap["HOME"] != "/var/lib/cli-home" {
+			t.Fatalf("HOME = %q, want /var/lib/cli-home", envMap["HOME"])
+		}
+		if envMap["PATH"] != "/opt/custom/bin:/usr/local/bin:/usr/bin:/bin" {
+			t.Fatalf("PATH = %q", envMap["PATH"])
+		}
+		if envMap["LANG"] != "C.UTF-8" {
+			t.Fatalf("LANG = %q", envMap["LANG"])
+		}
+	})
+
+	t.Run("rejects unsupported backend", func(t *testing.T) {
+		_, err := loadRunnerConfig(mapEnv(map[string]string{
+			"RUNNER_TOKEN":   validToken,
+			"RUNNER_BACKEND": "unknown-cli",
+		}))
+		if err == nil || !strings.Contains(err.Error(), "unsupported RUNNER_BACKEND") || !strings.Contains(err.Error(), "agy") {
+			t.Fatalf("expected unsupported backend error, got %v", err)
+		}
+	})
+}
+
+func TestIsolatedEnvExcludesSecretsAndDeduplicatesPath(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-secret")
+	t.Setenv("RUNNER_TOKEN", strings.Repeat("z", 32))
+
+	env := isolatedEnv("/home/cli", "/usr/local/bin/mycli")
+	joined := strings.Join(env, "\n")
+	for _, secret := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "RUNNER_TOKEN"} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("isolatedEnv leaked %s: %v", secret, env)
+		}
+	}
+	want := []string{
+		"HOME=/home/cli",
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"LANG=C.UTF-8",
+	}
+	if strings.Join(env, "|") != strings.Join(want, "|") {
+		t.Fatalf("isolatedEnv() = %v, want %v", env, want)
+	}
+}
+
+func TestRunnerBackendAbstractionAndHTTPStatuses(t *testing.T) {
+	t.Run("creates per-context workspace and maps wrapped errLoginRequired to 428", func(t *testing.T) {
+		var logs []string
+		var gotDir string
+		workspaceRoot := t.TempDir()
+		svc := &runnerService{
+			backend: stubBackend{
+				name: "stubcli",
+				run: func(_ context.Context, _ turn, runtime turnRuntime) (answer, error) {
+					gotDir = runtime.workspaceDir
+					_, _ = runtime.stderr.Write([]byte("please run stubcli login\n"))
+					return answer{}, fmt.Errorf("stubcli unauthenticated: %w", errLoginRequired)
+				},
+			},
+			workspaceRoot: workspaceRoot,
+			logf: func(format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			},
+		}
+		handler := runnerHandler("secret-token", svc.runTurn)
+		req := httptest.NewRequest(http.MethodPost, "/v1/turn", strings.NewReader(`{"contextId":"ctx-auth","prompt":"hello"}`))
+		req.Header.Set("Authorization", "Bearer secret-token")
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+
+		if recorder.Code != http.StatusPreconditionRequired {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusPreconditionRequired)
+		}
+		wantDir := filepath.Join(workspaceRoot, contextHash("ctx-auth"))
+		if gotDir != wantDir {
+			t.Fatalf("workspaceDir = %q, want %q", gotDir, wantDir)
+		}
+		info, err := os.Stat(wantDir)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("expected workspace directory %q to exist: %v", wantDir, err)
+		}
+		if len(logs) != 1 || !strings.Contains(logs[0], "stubcli turn failed") || !strings.Contains(logs[0], "please run stubcli login") {
+			t.Fatalf("unexpected logs: %v", logs)
+		}
+	})
+
+	t.Run("returns 429 on concurrent turn and 504 on timeout", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		handler := runnerHandler("secret-token", func(ctx context.Context, input turn) (answer, error) {
+			if input.Prompt == "block" {
+				close(started)
+				<-release
+				return answer{SessionID: "s1", Text: "done"}, nil
+			}
+			<-ctx.Done()
+			return answer{}, ctx.Err()
+		})
+
+		firstDone := make(chan int, 1)
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, "/v1/turn", strings.NewReader(`{"contextId":"ctx-1","prompt":"block"}`))
+			req.Header.Set("Authorization", "Bearer secret-token")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			firstDone <- rec.Code
+		}()
+		<-started
+
+		busyReq := httptest.NewRequest(http.MethodPost, "/v1/turn", strings.NewReader(`{"contextId":"ctx-2","prompt":"hi"}`))
+		busyReq.Header.Set("Authorization", "Bearer secret-token")
+		busyRec := httptest.NewRecorder()
+		handler.ServeHTTP(busyRec, busyReq)
+		if busyRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("concurrent status = %d, want %d", busyRec.Code, http.StatusTooManyRequests)
+		}
+
+		close(release)
+		if code := <-firstDone; code != http.StatusOK {
+			t.Fatalf("first request status = %d, want %d", code, http.StatusOK)
+		}
+
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		timeoutReq := httptest.NewRequest(http.MethodPost, "/v1/turn", strings.NewReader(`{"contextId":"ctx-3","prompt":"slow"}`)).WithContext(ctx)
+		timeoutReq.Header.Set("Authorization", "Bearer secret-token")
+		timeoutRec := httptest.NewRecorder()
+		handler.ServeHTTP(timeoutRec, timeoutReq)
+		if timeoutRec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("timeout status = %d, want %d", timeoutRec.Code, http.StatusGatewayTimeout)
+		}
+	})
+
+	t.Run("validates backend reply invariants and logs detailedError", func(t *testing.T) {
+		var logs []string
+		svc := &runnerService{
+			backend: stubBackend{
+				name: "stubcli",
+				run: func(_ context.Context, input turn, _ turnRuntime) (answer, error) {
+					switch input.Prompt {
+					case "empty-session":
+						return answer{SessionID: "", Text: "hi"}, nil
+					case "oversized":
+						return answer{SessionID: "s1", Text: strings.Repeat("x", maxReplyBytes+1)}, nil
+					default:
+						return answer{}, acpError{method: "session/prompt", code: -32603, message: "detailed failure"}
+					}
+				},
+			},
+			workspaceRoot: t.TempDir(),
+			logf: func(format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			},
+		}
+		if _, err := svc.runTurn(context.Background(), turn{ContextID: "c1", Prompt: "empty-session"}); err == nil {
+			t.Fatal("expected error for empty session ID")
+		}
+		if _, err := svc.runTurn(context.Background(), turn{ContextID: "c2", Prompt: "oversized"}); err == nil {
+			t.Fatal("expected error for oversized reply")
+		}
+		if _, err := svc.runTurn(context.Background(), turn{ContextID: "c3", Prompt: "acp-err"}); err == nil {
+			t.Fatal("expected error for acpError")
+		}
+		if len(logs) != 3 || !strings.Contains(logs[2], "ACP session/prompt failed (-32603): detailed failure") {
+			t.Fatalf("unexpected logs: %v", logs)
 		}
 	})
 }

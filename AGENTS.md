@@ -24,11 +24,12 @@ Always do all work inside a dedicated git worktree under `.worktrees/` (already 
 ## Repository Overview
 
 - `main.go` — CLI entrypoint (`byo-cli-agents actor|runner`) and shared request/response types & limits.
-- `actor.go` — kagent BYO A2A actor server; manages `/data/sessions/<sha256(ContextID)>` and calls the runner at `AGY_RUNNER_URL`.
-- `runner.go` — Private HTTP runner (`:8080`, `GET /readyz`, `POST /v1/turn`); authenticates via `AGY_BRIDGE_TOKEN` and runs `/opt/agy/agy acp` over stdin/stdout.
-- `bridge_test.go` — Go unit tests for ACP session handling and runner token validation.
-- `Dockerfile` — Multi-stage `linux/amd64` image (`golang` build + `alpine` runtime as UID/GID `1000:1000`).
-- `install-agy.sh` — Init-container script that downloads, SHA-512 verifies, and installs the Antigravity CLI to `/opt/agy/agy`.
+- `actor.go` — kagent BYO A2A actor server; manages `/data/sessions/<sha256(ContextID)>` and calls the runner at `RUNNER_URL`.
+- `runner.go` — Private HTTP runner (`:8080`, `GET /readyz`, `POST /v1/turn`), `Backend` interface, config loading (`RUNNER_TOKEN`, `RUNNER_BACKEND`, `RUNNER_HOME`, `RUNNER_WORKSPACE_DIR`, `RUNNER_CLI_BIN`), isolated subprocess env, common `errLoginRequired` (`428`) mapping, and stderr tail logging.
+- `backend_agy.go` — Antigravity CLI (`agy acp`) `Backend` implementation over JSON-RPC stdio.
+- `bridge_test.go` — Go unit tests for ACP session handling, runner backend abstraction, config/env isolation, and actor session handling.
+- `Dockerfile` — Multi-stage `linux/amd64` image (`golang` build + `debian:bookworm-slim` runtime as UID/GID `1000:1000`).
+- `install-agy.sh` — Init-container script that downloads, SHA-512 verifies, and installs the Antigravity CLI to `/opt/agy/agy` (auto-detecting glibc/musl).
 - `.github/workflows/image.yaml` — CI build/test verification on PRs & `main`, and GHCR image publishing on `vMAJOR.MINOR.PATCH` tags from `main`.
 - `.github/workflows/lint.yaml` — CI lint checks (`gofmt`, `go vet`, `shellcheck`) on PRs & `main`.
 
@@ -59,6 +60,6 @@ docker run --rm --entrypoint /usr/local/bin/install-agy byo-cli-agents:local
 
 ## Safety & Releases
 
-- Never commit credentials, Google account tokens, or `AGY_BRIDGE_TOKEN` values.
+- Never commit credentials, Google account tokens, or `RUNNER_TOKEN` values.
 - Target Pull Requests against `main`.
 - Release tags (`vMAJOR.MINOR.PATCH`) must point to commits on `main`.

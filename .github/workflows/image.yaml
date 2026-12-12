@@ -25,11 +25,11 @@ jobs:
         run: |
           docker run --rm --entrypoint /bin/sh byo-cli-agents:ci -eu -c '
             AGY_VERSION=1.5.25-4542227695927296 \
-            AGY_SHA512=2b61481376d21aae1bd1f940b23b10a84aa7c123e7fd6c07983b9de1899969eabdc1a19a480d4aa94a30eed02ab7f4a6eefae5922c67f486aea93fb8b5f8820a \
+            AGY_SHA512=b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a \
             /usr/local/bin/install-agy
             test "$(/opt/agy/agy --version)" = 1.5.25
             AGY_VERSION=1.5.25-4542227695927296 \
-            AGY_SHA512=2b61481376d21aae1bd1f940b23b10a84aa7c123e7fd6c07983b9de1899969eabdc1a19a480d4aa94a30eed02ab7f4a6eefae5922c67f486aea93fb8b5f8820a \
+            AGY_SHA512=b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a \
             /usr/local/bin/install-agy | grep -q "already installed"
             /usr/local/bin/install-agy
             /opt/agy/agy --version
@@ -66,7 +66,7 @@ jobs:
         run: |
           docker run --rm --entrypoint /bin/sh "$IMAGE:$GITHUB_REF_NAME" -eu -c '
             AGY_VERSION=1.5.25-4542227695927296 \
-            AGY_SHA512=2b61481376d21aae1bd1f940b23b10a84aa7c123e7fd6c07983b9de1899969eabdc1a19a480d4aa94a30eed02ab7f4a6eefae5922c67f486aea93fb8b5f8820a \
+            AGY_SHA512=b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a \
             /usr/local/bin/install-agy
             test "$(/opt/agy/agy --version)" = 1.5.25
             /usr/local/bin/install-agy
