@@ -4,5 +4,6 @@
 !go.sum
 !*.go
 !install-agy.sh
+!install-claude.sh
 !LICENSE
 !NOTICE
