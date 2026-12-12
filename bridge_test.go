@@ -6,7 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -877,13 +879,62 @@ func TestLoadRunnerConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("loads claude backend defaults and isolates ANTHROPIC_API_KEY", func(t *testing.T) {
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
+		cfg, err := loadRunnerConfig(mapEnv(map[string]string{
+			"RUNNER_TOKEN":      validToken,
+			"RUNNER_BACKEND":    "claude",
+			"ANTHROPIC_API_KEY": "sk-ant-should-not-leak",
+		}))
+		if err != nil {
+			t.Fatalf("loadRunnerConfig() error = %v", err)
+		}
+		if cfg.backendName != "claude" || cfg.backend.Name() != "claude" {
+			t.Fatalf("backend = (%q, %q), want claude", cfg.backendName, cfg.backend.Name())
+		}
+		if cfg.homeDir != "/home/claude" || cfg.workspaceDir != "/tmp/claude-workspaces" || cfg.cliBin != "/opt/claude/claude" {
+			t.Fatalf("unexpected default claude paths: %+v", cfg)
+		}
+		claude, ok := cfg.backend.(*claudeBackend)
+		if !ok {
+			t.Fatalf("expected *claudeBackend, got %T", cfg.backend)
+		}
+		joined := strings.Join(claude.env, "\n")
+		for _, forbidden := range []string{"ANTHROPIC_API_KEY", "RUNNER_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} {
+			if strings.Contains(joined, forbidden) {
+				t.Fatalf("claude.env unexpectedly contained %s: %v", forbidden, claude.env)
+			}
+		}
+	})
+
+	t.Run("forwards optional CLAUDE_CODE_OAUTH_TOKEN without leaking API key", func(t *testing.T) {
+		cfg, err := loadRunnerConfig(mapEnv(map[string]string{
+			"RUNNER_TOKEN":            validToken,
+			"RUNNER_BACKEND":          "claude",
+			"ANTHROPIC_API_KEY":       "sk-ant-secret",
+			"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-example",
+		}))
+		if err != nil {
+			t.Fatalf("loadRunnerConfig() error = %v", err)
+		}
+		claude := cfg.backend.(*claudeBackend)
+		joined := strings.Join(claude.env, "\n")
+		if !strings.Contains(joined, "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-example") {
+			t.Fatalf("expected CLAUDE_CODE_OAUTH_TOKEN in claude.env: %v", claude.env)
+		}
+		if strings.Contains(joined, "ANTHROPIC_API_KEY") {
+			t.Fatalf("ANTHROPIC_API_KEY leaked into claude.env: %v", claude.env)
+		}
+	})
+
 	t.Run("rejects unsupported backend", func(t *testing.T) {
 		_, err := loadRunnerConfig(mapEnv(map[string]string{
 			"RUNNER_TOKEN":   validToken,
 			"RUNNER_BACKEND": "unknown-cli",
 		}))
-		if err == nil || !strings.Contains(err.Error(), "unsupported RUNNER_BACKEND") || !strings.Contains(err.Error(), "agy") {
-			t.Fatalf("expected unsupported backend error, got %v", err)
+		if err == nil || !strings.Contains(err.Error(), "unsupported RUNNER_BACKEND") ||
+			!strings.Contains(err.Error(), "agy") || !strings.Contains(err.Error(), "claude") {
+			t.Fatalf("expected unsupported backend error listing agy and claude, got %v", err)
 		}
 	})
 }
@@ -1030,6 +1081,285 @@ func TestRunnerBackendAbstractionAndHTTPStatuses(t *testing.T) {
 		}
 		if len(logs) != 3 || !strings.Contains(logs[2], "ACP session/prompt failed (-32603): detailed failure") {
 			t.Fatalf("unexpected logs: %v", logs)
+		}
+	})
+}
+
+func TestHelperClaudeProcess(t *testing.T) {
+	mode := os.Getenv("CLAUDE_TEST_HELPER_MODE")
+	if mode == "" {
+		return
+	}
+	args := flag.Args()
+	promptBytes, _ := io.ReadAll(os.Stdin)
+	prompt := string(promptBytes)
+
+	var resumeID string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--resume" && i+1 < len(args) {
+			resumeID = args[i+1]
+		}
+	}
+
+	switch mode {
+	case "echo":
+		// Verify text-only safety flags are always present.
+		joined := strings.Join(args, "\x00")
+		for _, want := range []string{
+			"-p",
+			"--output-format\x00json",
+			"--tools\x00",
+			"--strict-mcp-config",
+			"--disable-slash-commands",
+			"--permission-mode\x00plan",
+		} {
+			if !strings.Contains(joined, want) {
+				_, _ = fmt.Fprintf(os.Stderr, "missing expected flag %q in args %q\n", want, args)
+				os.Exit(2)
+			}
+		}
+		sid := resumeID
+		if sid == "" {
+			sid = "claude-sess-new"
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(claudeResult{
+			Type:      "result",
+			Subtype:   "success",
+			IsError:   false,
+			SessionID: sid,
+			Result:    "reply:" + prompt,
+		})
+		os.Exit(0)
+
+	case "missing-session-fallback":
+		if resumeID == "expired-sess" {
+			_, _ = fmt.Fprintln(os.Stderr, "No conversation found with session ID: expired-sess")
+			os.Exit(1)
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(claudeResult{
+			Type:      "result",
+			Subtype:   "success",
+			SessionID: "fresh-claude-sess",
+			Result:    "recovered:" + prompt,
+		})
+		os.Exit(0)
+
+	case "resume-internal-error":
+		_, _ = fmt.Fprintln(os.Stderr, "fatal: internal store corruption")
+		os.Exit(1)
+
+	case "login-required-json":
+		// Matches actual `claude -p --output-format json` unauthenticated behavior (exit 1, JSON on stdout, empty stderr).
+		_ = json.NewEncoder(os.Stdout).Encode(claudeResult{
+			Type:      "result",
+			Subtype:   "success",
+			IsError:   true,
+			SessionID: "temp-sess",
+			Result:    "Not logged in · Please run /login",
+		})
+		os.Exit(1)
+
+	case "login-required-401":
+		status := 401
+		_ = json.NewEncoder(os.Stdout).Encode(claudeResult{
+			Type:           "result",
+			Subtype:        "error_during_execution",
+			IsError:        true,
+			APIErrorStatus: &status,
+			Result:         "OAuth token has expired",
+		})
+		os.Exit(1)
+
+	case "login-required-stderr":
+		_, _ = fmt.Fprintln(os.Stderr, "Authentication required: run claude auth login")
+		os.Exit(1)
+
+	case "oversized-reply":
+		_ = json.NewEncoder(os.Stdout).Encode(claudeResult{
+			Type:      "result",
+			Subtype:   "success",
+			SessionID: "s1",
+			Result:    strings.Repeat("a", maxReplyBytes+1),
+		})
+		os.Exit(0)
+
+	case "oversized-stdout":
+		_, _ = os.Stdout.Write(bytes.Repeat([]byte("x"), maxClaudeStdoutBytes+1024))
+		os.Exit(0)
+
+	case "noisy-crash":
+		_, _ = fmt.Fprint(os.Stderr, "OLD_CLAUDE_ERR\n")
+		_, _ = fmt.Fprint(os.Stderr, strings.Repeat("e", maxStderrBytes*2))
+		_, _ = fmt.Fprint(os.Stderr, "\nCLAUDE_TAIL_MARKER\n")
+		os.Exit(1)
+
+	case "json-error-detail":
+		_ = json.NewEncoder(os.Stdout).Encode(claudeResult{
+			Type:    "result",
+			Subtype: "error_during_execution",
+			IsError: true,
+			Result:  "rate limit reached for model",
+		})
+		os.Exit(1)
+
+	case "hang":
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+}
+
+func TestClaudeBackend(t *testing.T) {
+	helperService := func(t *testing.T, mode string, logs *[]string) *runnerService {
+		t.Helper()
+		return &runnerService{
+			backend: &claudeBackend{
+				bin:  os.Args[0],
+				args: []string{"-test.run=^TestHelperClaudeProcess$", "--"},
+				env:  append(os.Environ(), "CLAUDE_TEST_HELPER_MODE="+mode),
+			},
+			workspaceRoot: t.TempDir(),
+			logf: func(format string, args ...any) {
+				*logs = append(*logs, fmt.Sprintf(format, args...))
+			},
+		}
+	}
+
+	t.Run("creates session, enforces safety flags, and passes dash-prefixed prompt via stdin", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "echo", &logs)
+		got, err := svc.runTurn(context.Background(), turn{ContextID: "ctx-1", Prompt: "--not-a-flag hello"})
+		if err != nil {
+			t.Fatalf("runTurn() error = %v (logs=%v)", err, logs)
+		}
+		if got != (answer{SessionID: "claude-sess-new", Text: "reply:--not-a-flag hello"}) {
+			t.Fatalf("runTurn() = %+v", got)
+		}
+		if len(logs) != 0 {
+			t.Fatalf("expected no logs on success, got %v", logs)
+		}
+	})
+
+	t.Run("resumes existing session", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "echo", &logs)
+		got, err := svc.runTurn(context.Background(), turn{
+			ContextID: "ctx-1",
+			SessionID: "existing-claude-sess",
+			Prompt:    "follow up",
+		})
+		if err != nil {
+			t.Fatalf("runTurn() error = %v", err)
+		}
+		if got != (answer{SessionID: "existing-claude-sess", Text: "reply:follow up"}) {
+			t.Fatalf("runTurn() = %+v", got)
+		}
+	})
+
+	t.Run("falls back to fresh session when resume session is missing", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "missing-session-fallback", &logs)
+		got, err := svc.runTurn(context.Background(), turn{
+			ContextID: "ctx-1",
+			SessionID: "expired-sess",
+			Prompt:    "hello again",
+		})
+		if err != nil {
+			t.Fatalf("runTurn() error = %v (logs=%v)", err, logs)
+		}
+		if got != (answer{SessionID: "fresh-claude-sess", Text: "recovered:hello again"}) {
+			t.Fatalf("runTurn() = %+v", got)
+		}
+		if len(logs) != 0 {
+			t.Fatalf("expected no logs after successful fallback, got %v", logs)
+		}
+	})
+
+	t.Run("does not fall back on internal resume failure", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "resume-internal-error", &logs)
+		_, err := svc.runTurn(context.Background(), turn{
+			ContextID: "ctx-1",
+			SessionID: "existing-sess",
+			Prompt:    "hello",
+		})
+		if err == nil {
+			t.Fatal("expected error on internal resume failure")
+		}
+		if len(logs) != 1 || !strings.Contains(logs[0], "claude turn failed") || !strings.Contains(logs[0], "internal store corruption") {
+			t.Fatalf("unexpected logs: %v", logs)
+		}
+	})
+
+	t.Run("maps unauthenticated responses to errLoginRequired and HTTP 428", func(t *testing.T) {
+		for _, mode := range []string{"login-required-json", "login-required-401", "login-required-stderr"} {
+			t.Run(mode, func(t *testing.T) {
+				var logs []string
+				svc := helperService(t, mode, &logs)
+				handler := runnerHandler("secret-token", svc.runTurn)
+				req := httptest.NewRequest(http.MethodPost, "/v1/turn",
+					strings.NewReader(`{"contextId":"ctx-auth","sessionId":"existing-sess","prompt":"hello"}`))
+				req.Header.Set("Authorization", "Bearer secret-token")
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusPreconditionRequired {
+					t.Fatalf("status = %d, want %d (body=%q, logs=%v)", rec.Code, http.StatusPreconditionRequired, rec.Body.String(), logs)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects oversized reply and oversized stdout", func(t *testing.T) {
+		for _, mode := range []string{"oversized-reply", "oversized-stdout"} {
+			t.Run(mode, func(t *testing.T) {
+				var logs []string
+				svc := helperService(t, mode, &logs)
+				_, err := svc.runTurn(context.Background(), turn{ContextID: "ctx-size", Prompt: "hi"})
+				if err == nil || !strings.Contains(err.Error(), "size limit") {
+					t.Fatalf("expected size limit error, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("logs truncated stderr tail and JSON error details while hiding them from HTTP response", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "noisy-crash", &logs)
+		handler := runnerHandler("secret-token", svc.runTurn)
+		req := httptest.NewRequest(http.MethodPost, "/v1/turn", strings.NewReader(`{"contextId":"ctx-err","prompt":"hi"}`))
+		req.Header.Set("Authorization", "Bearer secret-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadGateway)
+		}
+		if strings.Contains(rec.Body.String(), "CLAUDE_TAIL_MARKER") {
+			t.Fatalf("stderr leaked in HTTP response: %q", rec.Body.String())
+		}
+		if len(logs) != 1 || !strings.Contains(logs[0], "stderr (truncated):") ||
+			!strings.Contains(logs[0], "CLAUDE_TAIL_MARKER") || strings.Contains(logs[0], "OLD_CLAUDE_ERR") {
+			t.Fatalf("unexpected stderr logs: %v", logs)
+		}
+
+		var detailLogs []string
+		detailSvc := helperService(t, "json-error-detail", &detailLogs)
+		if _, err := detailSvc.runTurn(context.Background(), turn{ContextID: "ctx-detail", Prompt: "hi"}); err == nil {
+			t.Fatal("expected error for JSON error result")
+		}
+		if len(detailLogs) != 1 || !strings.Contains(detailLogs[0], "rate limit reached for model") {
+			t.Fatalf("expected JSON error detail in runner logs, got %v", detailLogs)
+		}
+	})
+
+	t.Run("honors turn timeout", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "hang", &logs)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err := svc.runTurn(ctx, turn{ContextID: "ctx-timeout", Prompt: "hi"})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 		}
 	})
 }

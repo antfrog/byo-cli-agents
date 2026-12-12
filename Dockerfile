@@ -10,9 +10,10 @@ FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff6
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
-    && install -d -m 0750 -o 1000 -g 1000 /config /opt/agy
+    && install -d -m 0750 -o 1000 -g 1000 /config /opt/agy /opt/claude
 COPY --from=build /byo-cli-agents /usr/local/bin/byo-cli-agents
 COPY LICENSE NOTICE /usr/local/share/licenses/byo-cli-agents/
 COPY --chmod=0555 install-agy.sh /usr/local/bin/install-agy
+COPY --chmod=0555 install-claude.sh /usr/local/bin/install-claude
 USER 1000:1000
 ENTRYPOINT ["/usr/local/bin/byo-cli-agents"]
