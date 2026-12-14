@@ -927,14 +927,45 @@ func TestLoadRunnerConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("loads codex backend defaults and isolates OPENAI_API_KEY and CODEX_API_KEY", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "sk-openai-should-not-leak")
+		t.Setenv("CODEX_API_KEY", "sk-codex-should-not-leak")
+		cfg, err := loadRunnerConfig(mapEnv(map[string]string{
+			"RUNNER_TOKEN":   validToken,
+			"RUNNER_BACKEND": "codex",
+			"OPENAI_API_KEY": "sk-openai-should-not-leak",
+			"CODEX_API_KEY":  "sk-codex-should-not-leak",
+		}))
+		if err != nil {
+			t.Fatalf("loadRunnerConfig() error = %v", err)
+		}
+		if cfg.backendName != "codex" || cfg.backend.Name() != "codex" {
+			t.Fatalf("backend = (%q, %q), want codex", cfg.backendName, cfg.backend.Name())
+		}
+		if cfg.homeDir != "/home/codex" || cfg.workspaceDir != "/tmp/codex-workspaces" || cfg.cliBin != "/opt/codex/codex" {
+			t.Fatalf("unexpected default codex paths: %+v", cfg)
+		}
+		codex, ok := cfg.backend.(*codexBackend)
+		if !ok {
+			t.Fatalf("expected *codexBackend, got %T", cfg.backend)
+		}
+		joined := strings.Join(codex.env, "\n")
+		for _, forbidden := range []string{"OPENAI_API_KEY", "CODEX_API_KEY", "RUNNER_TOKEN"} {
+			if strings.Contains(joined, forbidden) {
+				t.Fatalf("codex.env unexpectedly contained %s: %v", forbidden, codex.env)
+			}
+		}
+	})
+
 	t.Run("rejects unsupported backend", func(t *testing.T) {
 		_, err := loadRunnerConfig(mapEnv(map[string]string{
 			"RUNNER_TOKEN":   validToken,
 			"RUNNER_BACKEND": "unknown-cli",
 		}))
 		if err == nil || !strings.Contains(err.Error(), "unsupported RUNNER_BACKEND") ||
-			!strings.Contains(err.Error(), "agy") || !strings.Contains(err.Error(), "claude") {
-			t.Fatalf("expected unsupported backend error listing agy and claude, got %v", err)
+			!strings.Contains(err.Error(), "agy") || !strings.Contains(err.Error(), "claude") ||
+			!strings.Contains(err.Error(), "codex") {
+			t.Fatalf("expected unsupported backend error listing agy, claude, codex, got %v", err)
 		}
 	})
 }
@@ -1349,6 +1380,287 @@ func TestClaudeBackend(t *testing.T) {
 		}
 		if len(detailLogs) != 1 || !strings.Contains(detailLogs[0], "rate limit reached for model") {
 			t.Fatalf("expected JSON error detail in runner logs, got %v", detailLogs)
+		}
+	})
+
+	t.Run("honors turn timeout", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "hang", &logs)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		_, err := svc.runTurn(ctx, turn{ContextID: "ctx-timeout", Prompt: "hi"})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+	})
+}
+
+func TestHelperCodexProcess(t *testing.T) {
+	mode := os.Getenv("CODEX_TEST_HELPER_MODE")
+	if mode == "" {
+		return
+	}
+	args := flag.Args()
+	promptBytes, _ := io.ReadAll(os.Stdin)
+	prompt := string(promptBytes)
+
+	isResume := false
+	var resumeID string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "resume" {
+			isResume = true
+			if i+3 < len(args) {
+				// resume --json --skip-git-repo-check <session_id> -
+				resumeID = args[len(args)-2]
+			}
+			break
+		}
+	}
+
+	switch mode {
+	case "echo":
+		// Verify safety flags and stdin prompt marker are always present.
+		joined := strings.Join(args, "\x00")
+		for _, want := range []string{
+			"-a\x00never",
+			"-s\x00read-only",
+			"exec",
+			"--json",
+			"--skip-git-repo-check",
+		} {
+			if !strings.Contains(joined, want) {
+				_, _ = fmt.Fprintf(os.Stderr, "missing expected flag %q in args %q\n", want, args)
+				os.Exit(2)
+			}
+		}
+		if len(args) == 0 || args[len(args)-1] != "-" {
+			_, _ = fmt.Fprintf(os.Stderr, "expected '-' stdin prompt marker at end of args %q\n", args)
+			os.Exit(2)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		if !isResume {
+			_ = enc.Encode(map[string]any{"type": "thread.started", "thread_id": "codex-thread-new"})
+		}
+		_ = enc.Encode(map[string]any{"type": "turn.started"})
+		_ = enc.Encode(map[string]any{
+			"type": "item.completed",
+			"item": map[string]any{"id": "item_0", "type": "reasoning", "text": "internal thought"},
+		})
+		_ = enc.Encode(map[string]any{
+			"type": "item.completed",
+			"item": map[string]any{"id": "item_1", "type": "agent_message", "text": "reply:" + prompt},
+		})
+		_ = enc.Encode(map[string]any{"type": "turn.completed"})
+		os.Exit(0)
+
+	case "missing-session-fallback":
+		if isResume && resumeID == "expired-thread" {
+			_, _ = fmt.Fprintln(os.Stderr, "Error: No recorded session found for expired-thread")
+			os.Exit(1)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		_ = enc.Encode(map[string]any{"type": "thread.started", "thread_id": "fresh-codex-thread"})
+		_ = enc.Encode(map[string]any{
+			"type": "item.completed",
+			"item": map[string]any{"id": "item_1", "type": "agent_message", "text": "recovered:" + prompt},
+		})
+		_ = enc.Encode(map[string]any{"type": "turn.completed"})
+		os.Exit(0)
+
+	case "resume-internal-error":
+		_, _ = fmt.Fprintln(os.Stderr, "Error: state db locked")
+		os.Exit(1)
+
+	case "login-required-stderr":
+		// Matches actual `codex exec` unauthenticated stderr.
+		_, _ = fmt.Fprintln(os.Stderr, "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.")
+		os.Exit(1)
+
+	case "login-required-event":
+		enc := json.NewEncoder(os.Stdout)
+		_ = enc.Encode(map[string]any{"type": "thread.started", "thread_id": "t1"})
+		_ = enc.Encode(map[string]any{
+			"type":  "turn.failed",
+			"error": map[string]any{"message": "401 Unauthorized: OAuth token expired"},
+		})
+		os.Exit(1)
+
+	case "oversized-reply":
+		enc := json.NewEncoder(os.Stdout)
+		_ = enc.Encode(map[string]any{"type": "thread.started", "thread_id": "t1"})
+		_ = enc.Encode(map[string]any{
+			"type": "item.completed",
+			"item": map[string]any{"id": "item_1", "type": "agent_message", "text": strings.Repeat("a", maxReplyBytes+1)},
+		})
+		os.Exit(0)
+
+	case "oversized-line":
+		_, _ = os.Stdout.Write(bytes.Repeat([]byte("x"), maxCodexLineBytes+1024))
+		_, _ = os.Stdout.Write([]byte("\n"))
+		os.Exit(0)
+
+	case "noisy-crash":
+		_, _ = fmt.Fprint(os.Stderr, "OLD_CODEX_ERR\n")
+		_, _ = fmt.Fprint(os.Stderr, strings.Repeat("e", maxStderrBytes*2))
+		_, _ = fmt.Fprint(os.Stderr, "\nCODEX_TAIL_MARKER\n")
+		os.Exit(1)
+
+	case "turn-failed-detail":
+		enc := json.NewEncoder(os.Stdout)
+		_ = enc.Encode(map[string]any{"type": "thread.started", "thread_id": "t1"})
+		_ = enc.Encode(map[string]any{
+			"type":  "turn.failed",
+			"error": map[string]any{"message": "upstream capacity exceeded"},
+		})
+		os.Exit(1)
+
+	case "hang":
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
+	}
+}
+
+func TestCodexBackend(t *testing.T) {
+	helperService := func(t *testing.T, mode string, logs *[]string) *runnerService {
+		t.Helper()
+		return &runnerService{
+			backend: &codexBackend{
+				bin:  os.Args[0],
+				args: []string{"-test.run=^TestHelperCodexProcess$", "--"},
+				env:  append(os.Environ(), "CODEX_TEST_HELPER_MODE="+mode),
+			},
+			workspaceRoot: t.TempDir(),
+			logf: func(format string, args ...any) {
+				*logs = append(*logs, fmt.Sprintf(format, args...))
+			},
+		}
+	}
+
+	t.Run("creates thread, enforces safety flags, ignores reasoning, and passes dash-prefixed prompt via stdin", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "echo", &logs)
+		got, err := svc.runTurn(context.Background(), turn{ContextID: "ctx-1", Prompt: "--not-a-flag hello"})
+		if err != nil {
+			t.Fatalf("runTurn() error = %v (logs=%v)", err, logs)
+		}
+		if got != (answer{SessionID: "codex-thread-new", Text: "reply:--not-a-flag hello"}) {
+			t.Fatalf("runTurn() = %+v", got)
+		}
+		if len(logs) != 0 {
+			t.Fatalf("expected no logs on success, got %v", logs)
+		}
+	})
+
+	t.Run("resumes existing thread", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "echo", &logs)
+		got, err := svc.runTurn(context.Background(), turn{
+			ContextID: "ctx-1",
+			SessionID: "existing-codex-thread",
+			Prompt:    "follow up",
+		})
+		if err != nil {
+			t.Fatalf("runTurn() error = %v (logs=%v)", err, logs)
+		}
+		if got != (answer{SessionID: "existing-codex-thread", Text: "reply:follow up"}) {
+			t.Fatalf("runTurn() = %+v", got)
+		}
+	})
+
+	t.Run("falls back to fresh thread when resumed session is missing", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "missing-session-fallback", &logs)
+		got, err := svc.runTurn(context.Background(), turn{
+			ContextID: "ctx-1",
+			SessionID: "expired-thread",
+			Prompt:    "hello again",
+		})
+		if err != nil {
+			t.Fatalf("runTurn() error = %v (logs=%v)", err, logs)
+		}
+		if got != (answer{SessionID: "fresh-codex-thread", Text: "recovered:hello again"}) {
+			t.Fatalf("runTurn() = %+v", got)
+		}
+		if len(logs) != 0 {
+			t.Fatalf("expected no logs after successful fallback, got %v", logs)
+		}
+	})
+
+	t.Run("does not fall back on internal resume failure", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "resume-internal-error", &logs)
+		_, err := svc.runTurn(context.Background(), turn{
+			ContextID: "ctx-1",
+			SessionID: "existing-thread",
+			Prompt:    "hello",
+		})
+		if err == nil {
+			t.Fatal("expected error on internal resume failure")
+		}
+		if len(logs) != 1 || !strings.Contains(logs[0], "codex turn failed") || !strings.Contains(logs[0], "state db locked") {
+			t.Fatalf("unexpected logs: %v", logs)
+		}
+	})
+
+	t.Run("maps unauthenticated responses to errLoginRequired and HTTP 428", func(t *testing.T) {
+		for _, mode := range []string{"login-required-stderr", "login-required-event"} {
+			t.Run(mode, func(t *testing.T) {
+				var logs []string
+				svc := helperService(t, mode, &logs)
+				handler := runnerHandler("secret-token", svc.runTurn)
+				req := httptest.NewRequest(http.MethodPost, "/v1/turn",
+					strings.NewReader(`{"contextId":"ctx-auth","sessionId":"existing-thread","prompt":"hello"}`))
+				req.Header.Set("Authorization", "Bearer secret-token")
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusPreconditionRequired {
+					t.Fatalf("status = %d, want %d (body=%q, logs=%v)", rec.Code, http.StatusPreconditionRequired, rec.Body.String(), logs)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects oversized reply and oversized stdout line", func(t *testing.T) {
+		for _, mode := range []string{"oversized-reply", "oversized-line"} {
+			t.Run(mode, func(t *testing.T) {
+				var logs []string
+				svc := helperService(t, mode, &logs)
+				_, err := svc.runTurn(context.Background(), turn{ContextID: "ctx-size", Prompt: "hi"})
+				if err == nil || !strings.Contains(err.Error(), "size limit") {
+					t.Fatalf("expected size limit error, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("logs truncated stderr tail and turn.failed details while hiding them from HTTP response", func(t *testing.T) {
+		var logs []string
+		svc := helperService(t, "noisy-crash", &logs)
+		handler := runnerHandler("secret-token", svc.runTurn)
+		req := httptest.NewRequest(http.MethodPost, "/v1/turn", strings.NewReader(`{"contextId":"ctx-err","prompt":"hi"}`))
+		req.Header.Set("Authorization", "Bearer secret-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadGateway)
+		}
+		if strings.Contains(rec.Body.String(), "CODEX_TAIL_MARKER") {
+			t.Fatalf("stderr leaked in HTTP response: %q", rec.Body.String())
+		}
+		if len(logs) != 1 || !strings.Contains(logs[0], "stderr (truncated):") ||
+			!strings.Contains(logs[0], "CODEX_TAIL_MARKER") || strings.Contains(logs[0], "OLD_CODEX_ERR") {
+			t.Fatalf("unexpected stderr logs: %v", logs)
+		}
+
+		var detailLogs []string
+		detailSvc := helperService(t, "turn-failed-detail", &detailLogs)
+		if _, err := detailSvc.runTurn(context.Background(), turn{ContextID: "ctx-detail", Prompt: "hi"}); err == nil {
+			t.Fatal("expected error for turn.failed")
+		}
+		if len(detailLogs) != 1 || !strings.Contains(detailLogs[0], "upstream capacity exceeded") {
+			t.Fatalf("expected turn.failed detail in runner logs, got %v", detailLogs)
 		}
 	})
 
