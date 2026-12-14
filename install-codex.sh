@@ -66,36 +66,44 @@ parse_version_token() {
 
 extract_release_field() {
     # $1 = release JSON, $2 = asset name, $3 = field ("tag" | "url" | "sha256")
-    printf '%s\n' "$1" | awk -v asset="$2" -v field="$3" '
+    # Uses only basic regexes (no [[:space:]]) for mawk/Debian compatibility and
+    # handles both compact and pretty-printed GitHub API JSON.
+    printf '%s\n' "$1" | tr '\r\n\t' '   ' | awk -v asset="$2" -v field="$3" '
         {
             if (field == "tag") {
-                if (match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                if (match($0, /"tag_name"[ ]*:[ ]*"[^"]*"/)) {
                     s = substr($0, RSTART, RLENGTH)
-                    sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", s)
+                    sub(/^"tag_name"[ ]*:[ ]*"/, "", s)
                     sub(/"$/, "", s)
                     print s
                     exit
                 }
                 next
             }
-            gsub(/\},\{/, "\n")
+            sub(/^.*"assets"[ ]*:[ ]*\[/, "")
+            gsub(/}[ ]*,[ ]*{/, "\n")
             n = split($0, chunks, "\n")
-            needle = "\"name\":\"" asset "\""
             for (i = 1; i <= n; i++) {
                 c = chunks[i]
-                if (index(c, needle) == 0) {
+                if (!match(c, /"name"[ ]*:[ ]*"[^"]*"/)) {
                     continue
                 }
-                if (field == "url" && match(c, /"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                name = substr(c, RSTART, RLENGTH)
+                sub(/^"name"[ ]*:[ ]*"/, "", name)
+                sub(/"$/, "", name)
+                if (name != asset) {
+                    continue
+                }
+                if (field == "url" && match(c, /"browser_download_url"[ ]*:[ ]*"[^"]*"/)) {
                     s = substr(c, RSTART, RLENGTH)
-                    sub(/^"browser_download_url"[[:space:]]*:[[:space:]]*"/, "", s)
+                    sub(/^"browser_download_url"[ ]*:[ ]*"/, "", s)
                     sub(/"$/, "", s)
                     print s
                     exit
                 }
-                if (field == "sha256" && match(c, /"digest"[[:space:]]*:[[:space:]]*"sha256:[0-9a-fA-F]+"/)) {
+                if (field == "sha256" && match(c, /"digest"[ ]*:[ ]*"sha256:[0-9a-fA-F]+"/)) {
                     s = substr(c, RSTART, RLENGTH)
-                    sub(/^"digest"[[:space:]]*:[[:space:]]*"sha256:/, "", s)
+                    sub(/^"digest"[ ]*:[ ]*"sha256:/, "", s)
                     sub(/"$/, "", s)
                     print s
                     exit
