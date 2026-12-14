@@ -41,6 +41,7 @@ type Backend interface {
 type backendConfig struct {
 	homeDir string
 	cliBin  string
+	getenv  func(string) string
 }
 
 type backendSpec struct {
@@ -56,6 +57,12 @@ var backendSpecs = map[string]backendSpec{
 		defaultWorkspaceDir: "/tmp/agy-workspaces",
 		defaultCLIBin:       "/opt/agy/agy",
 		newBackend:          newAgyBackend,
+	},
+	"claude": {
+		defaultHomeDir:      "/home/claude",
+		defaultWorkspaceDir: "/tmp/claude-workspaces",
+		defaultCLIBin:       "/opt/claude/claude",
+		newBackend:          newClaudeBackend,
 	},
 }
 
@@ -97,6 +104,7 @@ func loadRunnerConfig(getenv func(string) string) (runnerConfig, error) {
 	backend, err := spec.newBackend(backendConfig{
 		homeDir: homeDir,
 		cliBin:  cliBin,
+		getenv:  getenv,
 	})
 	if err != nil {
 		return runnerConfig{}, err

@@ -34,6 +34,19 @@ jobs:
             /usr/local/bin/install-agy
             /opt/agy/agy --version
           '
+      - name: Verify Claude Code installation
+        run: |
+          docker run --rm --entrypoint /bin/sh byo-cli-agents:ci -eu -c '
+            CLAUDE_VERSION=2.1.332 \
+            CLAUDE_SHA256=a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026 \
+            /usr/local/bin/install-claude
+            /opt/claude/claude --version | grep -q "^2\.1\.332 "
+            CLAUDE_VERSION=2.1.332 \
+            CLAUDE_SHA256=a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026 \
+            /usr/local/bin/install-claude | grep -q "already installed"
+            /usr/local/bin/install-claude
+            /opt/claude/claude --version
+          '
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -71,6 +84,16 @@ jobs:
             test "$(/opt/agy/agy --version)" = 1.5.25
             /usr/local/bin/install-agy
             /opt/agy/agy --version
+          '
+      - name: Verify Claude Code installation
+        run: |
+          docker run --rm --entrypoint /bin/sh "$IMAGE:$GITHUB_REF_NAME" -eu -c '
+            CLAUDE_VERSION=2.1.332 \
+            CLAUDE_SHA256=a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026 \
+            /usr/local/bin/install-claude
+            /opt/claude/claude --version | grep -q "^2\.1\.332 "
+            /usr/local/bin/install-claude
+            /opt/claude/claude --version
           '
       - name: Publish to GHCR
         env:
