@@ -10,7 +10,7 @@
 
 OAuth でサインインしたコーディング CLI を Kubernetes 上で BYO（Bring Your Own）**A2A（Agent-to-Agent）** エージェントとして実行するプロジェクトです。
 
-`byo-cli-agents` は CLI ベースのエージェントを A2A テキストチャットプロトコルで提供します（現在は [kagent](https://kagent.dev/) の BYO エージェントランタイムと連携し、[Antigravity CLI (`agy`)](https://antigravity.google/docs/install/?tab=cli) および [Claude Code (`claude`)](https://code.claude.com/docs) バックエンドに対応しており、拡張可能な Runner バックエンドインターフェースにより他の OAuth CLI にも対応できるよう設計されています）。
+`byo-cli-agents` は CLI ベースのエージェントを A2A テキストチャットプロトコルで提供します（現在は [kagent](https://kagent.dev/) の BYO エージェントランタイムと連携し、[Antigravity CLI (`agy`)](https://antigravity.google/docs/install/?tab=cli)、[Claude Code (`claude`)](https://code.claude.com/docs)、[OpenAI Codex CLI (`codex`)](https://github.com/openai/codex) の各バックエンドに対応しています）。
 
 ---
 
@@ -23,12 +23,12 @@ flowchart LR
     K["kagent (A2A)"] -->|"A2A テキストチャット"| A["Actor (byo-cli-agents actor)"]
     A -->|"HTTP POST /v1/turn + プレースホルダートークン"| E["Agent Substrate Egress"]
     E -->|"RUNNER_TOKEN に置換"| R["Runner (byo-cli-agents runner)"]
-    R -->|"選択されたバックエンド (RUNNER_BACKEND)"| CLI["OAuth CLI (/opt/agy/agy または /opt/claude/claude)"]
+    R -->|"選択されたバックエンド (RUNNER_BACKEND)"| CLI["OAuth CLI (/opt/agy/agy, /opt/claude/claude, /opt/codex/codex)"]
 ```
 
 1. **Actor (`byo-cli-agents actor`)** — kagent の BYO A2A エージェントとして動作します。バックエンド非依存で、A2A 経由でテキストメッセージを受け取り、コンテキストごとのセッション ID を管理しながら各ターンを `RUNNER_URL` に転送します。
-2. **Runner (`byo-cli-agents runner`)** — プライベートネットワーク上で動作します。共通レイヤーで `RUNNER_TOKEN` 検証、同時 1 ターン制御（`429`）、ターンタイムアウト（`504`）、コンテキスト別ワークスペース隔離、失敗時の stderr tail ログ出力、OAuth 未ログイン検知（`428`）を担います。`RUNNER_BACKEND`（`agy` または `claude`、デフォルト `agy`）で選択された CLI ドライバーが、隔離された OAuth 専用環境（`HOME`、`PATH`、`LANG=C.UTF-8`、および `claude` 選択時の任意 `CLAUDE_CODE_OAUTH_TOKEN`）で CLI を実行します。
-3. **インストーラー（`/usr/local/bin/install-agy`、`/usr/local/bin/install-claude`）** — CLI バイナリをランタイムイメージから分離するため、Runner と同じ Pod 内の init コンテナで実行します。Pod 起動時に各インストーラーが公式の最新（または指定）リリースを取得し、チェックサムとバージョンを検証した上で `/opt/<backend>/<bin>` に配置します。
+2. **Runner (`byo-cli-agents runner`)** — プライベートネットワーク上で動作します。共通レイヤーで `RUNNER_TOKEN` 検証、同時 1 ターン制御（`429`）、ターンタイムアウト（`504`）、コンテキスト別ワークスペース隔離、失敗時の stderr tail ログ出力、OAuth 未ログイン検知（`428`）を担います。`RUNNER_BACKEND`（`agy`、`claude`、`codex`、デフォルト `agy`）で選択された CLI ドライバーが、隔離された OAuth 専用環境（`HOME`、`PATH`、`LANG=C.UTF-8`、および `claude` 選択時の任意 `CLAUDE_CODE_OAUTH_TOKEN`）で CLI を実行します。
+3. **インストーラー（`/usr/local/bin/install-agy`、`/usr/local/bin/install-claude`、`/usr/local/bin/install-codex`）** — CLI バイナリをランタイムイメージから分離するため、Runner と同じ Pod 内の init コンテナで実行します。Pod 起動時に各インストーラーが公式の最新（または指定）リリースを取得し、チェックサムとバージョンを検証した上で `/opt/<backend>/<bin>` に配置します。
 
 ---
 
@@ -53,18 +53,22 @@ flowchart LR
 - **Init コンテナ（`claude` バックエンド）**: 同じイメージをエントリポイント `/usr/local/bin/install-claude` で実行します。init コンテナと Runner コンテナの両方に、書き込み可能な共有ボリュームを `/opt/claude` としてマウントしてください。
   - デフォルト（`CLAUDE_VERSION` 未設定または `latest`）では Anthropic 公式リリースチャンネルから最新の Claude Code を取得します（`CLAUDE_VERSION=stable` で安定版チャンネルも指定可能）。リリースマニフェストの SHA-256 チェックサムを検証した上で `/opt/claude/claude` に配置します（すでに対象バージョンなら再ダウンロードをスキップします）。
   - 特定バージョンに固定する場合は `CLAUDE_VERSION`（例: `2.1.332`）を指定してください（`CLAUDE_SHA256` は任意ですが、`CLAUDE_URL` を指定する場合は必須です）。
+- **Init コンテナ（`codex` バックエンド）**: 同じイメージをエントリポイント `/usr/local/bin/install-codex` で実行します。init コンテナと Runner コンテナの両方に、書き込み可能な共有ボリュームを `/opt/codex` としてマウントしてください。
+  - デフォルト（`CODEX_VERSION` 未設定または `latest`）では `openai/codex` の公式 GitHub リリースから最新版を取得し、リリースメタデータの SHA-256 ダイジェストを検証した上で `/opt/codex/codex` に配置します（すでに対象バージョンなら再ダウンロードをスキップします。匿名 GitHub API のレート制限を回避するため任意で `GITHUB_TOKEN` を設定できます）。
+  - 特定バージョンに固定する場合は `CODEX_VERSION`（例: `0.177.3`）を指定してください（`CODEX_SHA256` を併用すると GitHub API 問い合わせをスキップできます。`CODEX_URL` を指定する場合は `CODEX_SHA256` が必須です）。
 - **バックエンドとパス設定**:
-  - `RUNNER_BACKEND` で CLI バックエンドを選択します（`agy` デフォルト、または `claude`）。
+  - `RUNNER_BACKEND` で CLI バックエンドを選択します（`agy` デフォルト、`claude`、または `codex`）。
   - バックエンド別のデフォルトパス（いずれも `RUNNER_HOME`、`RUNNER_WORKSPACE_DIR`、`RUNNER_CLI_BIN` で上書き可能）:
     - `agy`: `/home/agy`, `/tmp/agy-workspaces`, `/opt/agy/agy`
     - `claude`: `/home/claude`, `/tmp/claude-workspaces`, `/opt/claude/claude`
+    - `codex`: `/home/codex`, `/tmp/codex-workspaces`, `/opt/codex/codex`
 - **書き込み可能なディレクトリ**: `RUNNER_HOME` には永続ストレージを、`RUNNER_WORKSPACE_DIR`（デフォルト `/tmp` 配下）には書き込み可能なストレージをマウントしてください（UID/GID `1000` から書き込み可能である必要があります）。
 - **認証トークン**: Kubernetes Secret から `RUNNER_TOKEN` を設定してください（**32 バイト以上**が必要です）。
 - **ポートとヘルスチェック**: Runner はポート `8080` で待ち受け、`GET /readyz` を提供します（HTTP サーバー稼働時に `204` を返します）。
 
 ### 2. OAuth サインイン
 
-Runner は API キー（`ANTHROPIC_API_KEY` など）を使用せず、CLI サブプロセスにも渡しません。
+Runner は API キー（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`CODEX_API_KEY` など）を使用せず、CLI サブプロセスにも渡しません。
 
 #### Antigravity (`RUNNER_BACKEND=agy`)
 
@@ -83,6 +87,14 @@ kubectl exec -it deployment/claude -- env HOME=/home/claude /opt/claude/claude a
 ```
 
 または、Pod 内にブラウザがないヘッドレス環境では、ブラウザが使えるローカル端末で `claude setup-token` を実行して長期有効な OAuth トークンを発行し、Runner コンテナに `CLAUDE_CODE_OAUTH_TOKEN` Kubernetes Secret として設定することもできます。
+
+#### Codex CLI (`RUNNER_BACKEND=codex`)
+
+ブラウザのない Runner Pod 内で OAuth Device Code フローによりサインインしてください（認証情報は `/home/codex/.codex/auth.json` に保存されます）:
+
+```sh
+kubectl exec -it deployment/codex -- env HOME=/home/codex /opt/codex/codex login --device-auth
+```
 
 *（Deployment 名やパスは実際のデプロイ構成に合わせて置き換えてください。）*
 
@@ -103,18 +115,19 @@ kagent の BYO エージェントで、同じイメージを `actor` 引数を�
 | --- | --- | --- | --- | --- |
 | **Init コンテナ（`agy`）** | `/usr/local/bin/install-agy` | `AGY_VERSION`（任意、デフォルト `latest`）、`AGY_SHA512`（任意、過去バージョンの固定または `AGY_URL` 指定時は必須）、`AGY_URL`（任意）、`AGY_INSTALL_DIR`（任意、デフォルト `/opt/agy`） | `/opt/agy`（書き込み可、Runner と共有） | Google へのアウトバウンド HTTPS |
 | **Init コンテナ（`claude`）** | `/usr/local/bin/install-claude` | `CLAUDE_VERSION`（任意、デフォルト `latest`、`stable` または semver 指定可）、`CLAUDE_SHA256`（任意、`CLAUDE_URL` 指定時は必須）、`CLAUDE_URL`（任意）、`CLAUDE_INSTALL_DIR`（任意、デフォルト `/opt/claude`） | `/opt/claude`（書き込み可、Runner と共有） | Anthropic（`downloads.claude.ai`）へのアウトバウンド HTTPS |
-| **Runner** | `runner` | `RUNNER_TOKEN`（Secret、32 バイト以上）、`RUNNER_BACKEND`（任意、`agy` \| `claude`、デフォルト `agy`）、`RUNNER_HOME`（任意）、`RUNNER_WORKSPACE_DIR`（任意）、`RUNNER_CLI_BIN`（任意）、`CLAUDE_CODE_OAUTH_TOKEN`（任意、`claude` 用 Secret） | `/opt/<backend>`（init と共有）、`/home/<backend>`（永続・書き込み可）、`/tmp`（書き込み可） | `:8080` で待機（`GET /readyz`, `POST /v1/turn`） |
+| **Init コンテナ（`codex`）** | `/usr/local/bin/install-codex` | `CODEX_VERSION`（任意、デフォルト `latest`）、`CODEX_SHA256`（任意、`CODEX_URL` 指定時は必須）、`CODEX_URL`（任意）、`CODEX_INSTALL_DIR`（任意、デフォルト `/opt/codex`）、`GITHUB_TOKEN`（任意） | `/opt/codex`（書き込み可、Runner と共有） | GitHub（`openai/codex`）へのアウトバウンド HTTPS |
+| **Runner** | `runner` | `RUNNER_TOKEN`（Secret、32 バイト以上）、`RUNNER_BACKEND`（任意、`agy` \| `claude` \| `codex`、デフォルト `agy`）、`RUNNER_HOME`（任意）、`RUNNER_WORKSPACE_DIR`（任意）、`RUNNER_CLI_BIN`（任意）、`CLAUDE_CODE_OAUTH_TOKEN`（任意、`claude` 用 Secret） | `/opt/<backend>`（init と共有）、`/home/<backend>`（永続・書き込み可）、`/tmp`（書き込み可） | `:8080` で待機（`GET /readyz`, `POST /v1/turn`） |
 | **Actor** | `actor` | `RUNNER_URL` | `/config`（kagent ブートストラップ）、`/data`（セッション状態） | kagent A2A、Substrate 経由で Runner へ送信 |
 
 ---
 
 ## セキュリティと制限事項
 
-- **OAuth 専用・隔離された実行環境**: CLI サブプロセスには `HOME`、`PATH`、`LANG=C.UTF-8`（および `claude` で明示設定した場合のみ `CLAUDE_CODE_OAUTH_TOKEN`）のみが渡され、`ANTHROPIC_API_KEY` などの API キーや `RUNNER_TOKEN` は継承されません。アクセスはサインイン済みアカウントの所有者のみに制限してください。
+- **OAuth 専用・隔離された実行環境**: CLI サブプロセスには `HOME`、`PATH`、`LANG=C.UTF-8`（および `claude` で明示設定した場合のみ `CLAUDE_CODE_OAUTH_TOKEN`）のみが渡され、`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`CODEX_API_KEY` などの API キーや `RUNNER_TOKEN` は継承されません。アクセスはサインイン済みアカウントの所有者のみに制限してください。
 - **テキストのみ対応**: テキストメッセージのみ受け付けます（プロンプト最大 16 KiB、応答最大 256 KiB、1 ターンあたりタイムアウト 2 分）。
 - **同時処理は 1 ターンのみ**: Runner は 1 度に 1 つのターンしか処理しません。重複するリクエストには HTTP `429` を返します。
-- **安全な読み取り専用 / Plan デフォルト**: すべてのバックエンドは副作用を防ぐモードで動作します。`agy` は `plan` モードで動作して ACP の権限リクエストを自動拒否し、`claude` は `--tools "" --strict-mcp-config --disable-slash-commands --permission-mode plan` により組み込みツール・MCP サーバー・スラッシュコマンドをすべて無効化します。
-- **利用規約**: コンテナイメージに含まれるのはこのランタイム本体とインストーラースクリプトのみです。CLI バイナリは Pod 起動時に公式提供元から直接ダウンロードされます。Antigravity の利用には [Google の利用規約](https://antigravity.google/terms)が、Claude Code の利用には [Anthropic のコンシューマー利用規約](https://www.anthropic.com/legal/consumer-terms)が適用されます（コンシューマー向けサブスクリプション OAuth トークンをリモート／自動化ハーネスで利用する際の制限事項をデプロイ前にご確認ください）。
+- **安全な読み取り専用 / Plan デフォルト**: すべてのバックエンドは副作用を防ぐモードで動作します。`agy` は `plan` モードで動作して ACP の権限リクエストを自動拒否し、`claude` は `--tools "" --strict-mcp-config --disable-slash-commands --permission-mode plan` で組み込みツール・MCP サーバー・スラッシュコマンドをすべて無効化し、`codex` は `-a never -s read-only exec --json --skip-git-repo-check` により読み取り専用サンドボックス・承認ブロック・Web 検索無効で動作します。
+- **利用規約**: コンテナイメージに含まれるのはこのランタイム本体とインストーラースクリプトのみです。CLI バイナリは Pod 起動時に公式提供元から直接ダウンロードされます。各 CLI の利用には提供元の利用規約が適用されます: [Google の利用規約](https://antigravity.google/terms)（Antigravity）、[Anthropic のコンシューマー利用規約](https://www.anthropic.com/legal/consumer-terms)（Claude Code）、[OpenAI の利用規約](https://openai.com/policies/terms-of-use)（Codex CLI）。コンシューマー向けサブスクリプション OAuth 認証情報をリモート／自動化ハーネスで利用する際の制限事項をデプロイ前にご確認ください。
 
 ---
 
@@ -132,6 +145,7 @@ docker buildx build --platform linux/amd64 --load -t byo-cli-agents:local .
 # CLI インストーラーのスモークテスト
 docker run --rm --entrypoint /usr/local/bin/install-agy byo-cli-agents:local
 docker run --rm --entrypoint /usr/local/bin/install-claude byo-cli-agents:local
+docker run --rm --entrypoint /usr/local/bin/install-codex byo-cli-agents:local
 ```
 
 ### CI とイメージ公開

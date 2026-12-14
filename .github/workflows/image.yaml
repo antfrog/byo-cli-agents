@@ -47,6 +47,21 @@ jobs:
             /usr/local/bin/install-claude
             /opt/claude/claude --version
           '
+      - name: Verify Codex CLI installation
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker run --rm -e GITHUB_TOKEN --entrypoint /bin/sh byo-cli-agents:ci -eu -c '
+            CODEX_VERSION=0.177.3 \
+            CODEX_SHA256=bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a \
+            /usr/local/bin/install-codex
+            /opt/codex/codex --version | grep -q "0\.177\.3$"
+            CODEX_VERSION=0.177.3 \
+            CODEX_SHA256=bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a \
+            /usr/local/bin/install-codex | grep -q "already installed"
+            /usr/local/bin/install-codex
+            /opt/codex/codex --version
+          '
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -94,6 +109,18 @@ jobs:
             /opt/claude/claude --version | grep -q "^2\.1\.332 "
             /usr/local/bin/install-claude
             /opt/claude/claude --version
+          '
+      - name: Verify Codex CLI installation
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker run --rm -e GITHUB_TOKEN --entrypoint /bin/sh "$IMAGE:$GITHUB_REF_NAME" -eu -c '
+            CODEX_VERSION=0.177.3 \
+            CODEX_SHA256=bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a \
+            /usr/local/bin/install-codex
+            /opt/codex/codex --version | grep -q "0\.177\.3$"
+            /usr/local/bin/install-codex
+            /opt/codex/codex --version
           '
       - name: Publish to GHCR
         env:

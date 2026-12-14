@@ -64,6 +64,12 @@ var backendSpecs = map[string]backendSpec{
 		defaultCLIBin:       "/opt/claude/claude",
 		newBackend:          newClaudeBackend,
 	},
+	"codex": {
+		defaultHomeDir:      "/home/codex",
+		defaultWorkspaceDir: "/tmp/codex-workspaces",
+		defaultCLIBin:       "/opt/codex/codex",
+		newBackend:          newCodexBackend,
+	},
 }
 
 type runnerConfig struct {

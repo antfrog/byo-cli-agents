@@ -36,4 +36,4 @@ jobs:
               go vet -mod=readonly ./...
             '
       - name: Lint shell scripts
-        run: shellcheck install-agy.sh install-claude.sh
+        run: shellcheck install-agy.sh install-claude.sh install-codex.sh
